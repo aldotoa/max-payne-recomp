@@ -2904,6 +2904,56 @@ def test_c_heap_direct_calls():
         assert kind == "PyHeap" and hd == (0, 0), (kind, hd)
     print("  %d hp calls: %s heap, same pointers, state and heap as emulated; served in C: %s" % (len(ref), kind, hd))
 
+
+def test_c_heap_second_region():
+    """heap.c with a second region (lift_heap_add_region, the host's heap above 2 GB): fresh memory comes from the
+    first region until a block no longer fits, then from the second; the first's unused tail becomes a free block that
+    later allocations reuse; a VirtualAlloc reservation that would cross the first region's limit moves on as well;
+    the second region exhausted fails as before."""
+    e, n = new_emu()
+    lib = n.lib
+    if not hasattr(lib, "lift_heap_add_region"):
+        print("  (library predates the second region)")
+        return
+    lib.lift_heap_reset.argtypes = [ctypes.c_uint64, ctypes.c_uint64]
+    lib.lift_heap_add_region.argtypes = [ctypes.c_uint64, ctypes.c_uint64]
+    lib.lift_heap_alloc.argtypes = [ctypes.c_uint32, ctypes.POINTER(ctypes.c_int)]
+    lib.lift_heap_alloc.restype = ctypes.c_uint32
+    lib.lift_heap_reserve.argtypes = [ctypes.c_uint32, ctypes.c_int]
+    lib.lift_heap_reserve.restype = ctypes.c_uint32
+    lib.lift_heap_next.restype = ctypes.c_uint64
+    reused = ctypes.c_int()
+
+    def alloc(size):
+        return lib.lift_heap_alloc(size, ctypes.byref(reused)), reused.value
+
+    lo, hi = 0x20000000, 0x80000000
+    try:
+        lib.lift_heap_reset(lo, lo + 0x10000)
+        lib.lift_heap_add_region(hi, hi + 0x20000)
+        assert alloc(0x8000) == (lo, 0)
+        assert alloc(0x7000) == (lo + 0x8000, 0)
+        assert alloc(0x2000) == (hi, 0)                  # 0x1000 left below the first limit: on to the second
+        assert alloc(0x800) == (lo + 0xf000, 1)          # the first region's tail, now a free block
+        p = lib.lift_heap_reserve(0x1e000, 1)            # VirtualAlloc past the second region's end: not limited
+        assert p == hi + 0x2000, hex(p)
+        assert alloc(0x800) == (lo + 0xf800, 1)          # the rest of the tail
+        assert alloc(0x10)[0] == 0                       # both regions used up
+
+        lib.lift_heap_reset(lo, lo + 0x10000)            # a reservation crossing the first limit moves on too
+        lib.lift_heap_add_region(hi, hi + 0x20000)
+        assert alloc(0xc000) == (lo, 0)
+        assert lib.lift_heap_reserve(0x8000, 1) == hi
+        assert lib.lift_heap_next() == hi + 0x8000
+
+        lib.lift_heap_reset(lo, lo + 0x10000)            # a reset drops the second region
+        assert alloc(0x10000) == (lo, 0)
+        assert alloc(0x10)[0] == 0
+    finally:
+        lib.lift_heap_reset(mpemu.HEAP_BASE, mpemu.HEAP_BASE + mpemu.HEAP_SIZE)
+    print("  second region: used once the first is full, the first's tail reused, reservations moved on")
+
+
 def test_hle_direct():
     """A call or tail jump from lifted code to an HLE stub in mpemu.HLE_DIRECT runs the handler without the emulator
     (runtime.c hle_direct; fast path only) and leaves what the emulated call leaves: result, GPRs, flags, x87 state, the

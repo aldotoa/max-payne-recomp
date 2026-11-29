@@ -123,6 +123,7 @@ const char *lift_crt_name(uint32_t i);
  * lift_heap_free; lift_heap_direct serves KERNEL32 HeapAlloc/HeapFree (stub indexes from lift_heap_direct_bind) for
  * runtime.c hle_direct. See heap.c for each call. */
 void lift_heap_reset(uint64_t next, uint64_t limit);
+void lift_heap_add_region(uint64_t base, uint64_t limit);
 void lift_heap_set_live(uint32_t p, uint32_t size, uint32_t cap);
 void lift_heap_add_free(uint32_t p, uint32_t size);
 uint32_t lift_heap_alloc(uint32_t size, int *reused);

@@ -22,7 +22,13 @@
 #define STUB_SIZE 0x00100000u
 #define STUB_STRIDE 16u
 #define HEAP_BASE 0x20000000u
-#define HEAP_SIZE 0x20000000u
+/* Up to just below MFC42.DLL (0x5F400000): 1008 MB. 512 MB (the emulator's) ran out on the first level with HD texture
+ * mods (levels of 30-70 MB, 1024x1024 skins). */
+#define HEAP_SIZE 0x3F000000u
+/* The heap's second region, used once the first is full: above 2 GB, as Windows gives a large-address-aware exe
+ * (the 4 GB patch HD texture mods apply). Nothing else is mapped there. */
+#define HEAP2_BASE 0x80000000u
+#define HEAP2_SIZE 0x7F000000u
 
 typedef struct {
     char *name;
