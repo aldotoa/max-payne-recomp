@@ -6,7 +6,9 @@
  * - Free blocks: address-ordered by (start, end) maps, coalesced with their neighbours, and in size classes (bit length
  *   of the size). take(n) looks at the class of n and up, and takes the lowest-addressed block that fits in the first
  *   class that has one; the rest of the block stays free.
- * - Fresh memory comes from a bump pointer (next) up to limit.
+ * - Fresh memory comes from a bump pointer (next) up to limit. With a second region (lift_heap_add_region), the bump
+ *   pointer moves on to it once the first is full, the first's unused tail going to the free blocks: as Windows hands a
+ *   large-address-aware exe memory above 2 GB once the space below is used up (HD texture mods need more than 1 GB).
  *
  * Python owns the heap until the fast path starts (emu/native.py enable_fast): it then copies its state here
  * (lift_heap_reset, lift_heap_set_live, lift_heap_add_free) and Emu.alloc/free call in through ctypes. Calls from lifted
@@ -122,6 +124,7 @@ static int32_t g_nodes_cap, g_nodes_n, g_node_free = -1;
 static int32_t g_cls[CLASSES];
 static Map g_start, g_end, g_live;           /* start -> node; end -> node; live p -> size | cap << 32 */
 static uint64_t g_next, g_limit, g_free_total, g_live_caps;
+static uint64_t g_next2, g_limit2;           /* the second region (lift_heap_add_region); 0: none */
 static uint32_t g_live_capped;               /* live blocks with a cap (alloc() blocks) */
 static uint64_t g_direct_alloc, g_direct_free;
 static uint32_t g_idx_alloc = UINT32_MAX, g_idx_free = UINT32_MAX;
@@ -217,6 +220,7 @@ void lift_heap_reset(uint64_t next, uint64_t limit)
         g_cls[c] = -1;
     g_next = next;
     g_limit = limit;
+    g_next2 = g_limit2 = 0;
     g_free_total = g_live_caps = 0;
     g_live_capped = 0;
     g_direct_alloc = g_direct_free = 0;
@@ -240,6 +244,27 @@ void lift_heap_set_live(uint32_t p, uint32_t size, uint32_t cap)
 
 void lift_heap_add_free(uint32_t p, uint32_t size) { free_add(p, size); }
 
+/* The region [base, limit) the bump pointer moves on to when the one given to lift_heap_reset is full. */
+void lift_heap_add_region(uint64_t base, uint64_t limit)
+{
+    g_next2 = base;
+    g_limit2 = limit;
+}
+
+/* need more bytes at the bump pointer than the current region has: move on to the second region (1), or 0 */
+static int next_region(void)
+{
+    if (!g_limit2)
+        return 0;
+    uint64_t q = (g_next + 15) & ~(uint64_t)15;
+    if (q < g_limit && g_limit - q >= 16)
+        free_add((uint32_t)q, (uint32_t)(g_limit - q));
+    g_next = g_next2;
+    g_limit = g_limit2;
+    g_next2 = g_limit2 = 0;
+    return 1;
+}
+
 /* Emu.alloc without the zeroing: the block for size bytes (size >= 1), or 0 when the heap is exhausted. *reused is 1
  * for a block from the free list (its memory is not zero), 0 for fresh memory. */
 uint32_t lift_heap_alloc(uint32_t size, int *reused)
@@ -250,8 +275,13 @@ uint32_t lift_heap_alloc(uint32_t size, int *reused)
         *reused = 1;
     } else {
         uint64_t q = (g_next + 15) & ~(uint64_t)15;
-        if (q + cap > g_limit)
-            return 0;
+        if (q + cap > g_limit) {
+            if (!next_region())
+                return 0;
+            q = (g_next + 15) & ~(uint64_t)15;
+            if (q + cap > g_limit)
+                return 0;
+        }
         g_next = q + cap;
         p = (uint32_t)q;
         *reused = 0;
@@ -290,6 +320,8 @@ uint32_t lift_heap_reserve(uint32_t size, int record)
 {
     uint64_t p = (g_next + 0xfff) & ~(uint64_t)0xfff;
     uint32_t sz = record ? size : (size ? size : 1);
+    if (p + sz > g_limit && next_region())
+        p = (g_next + 0xfff) & ~(uint64_t)0xfff;
     g_next = p + (((uint64_t)sz + 0xfff) & ~(uint64_t)0xfff);
     if (record)
         lift_heap_set_live((uint32_t)p, size, 0);

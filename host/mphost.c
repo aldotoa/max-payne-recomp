@@ -54,6 +54,7 @@ static struct {
     void (*heap_set_live)(uint32_t, uint32_t, uint32_t);
     uint32_t (*heap_reserve)(uint32_t, int);
     void (*heap_stats)(uint64_t *);
+    void (*heap_add_region)(uint64_t, uint64_t);   /* NULL in a library from before it */
     void (*heap_direct_bind)(uint32_t, uint32_t);
     void (*seh_bind)(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
     void (*seh_stats)(uint64_t *);
@@ -116,6 +117,7 @@ static void lib_open(const char *path)
     S(heap_set_live, "lift_heap_set_live");
     S(heap_reserve, "lift_heap_reserve");
     S(heap_stats, "lift_heap_stats");
+    *(void **)&L.heap_add_region = dlsym(h, "lift_heap_add_region");
     S(heap_direct_bind, "lift_heap_direct_bind");
     S(seh_bind, "lift_seh_bind");
     S(seh_stats, "lift_seh_stats");
@@ -187,14 +189,29 @@ static inline void w32(uint32_t a, uint32_t v) { memcpy(gptr(a), &v, 4); }
 static inline uint32_t r32(uint32_t a) { uint32_t v; memcpy(&v, gptr(a), 4); return v; }
 static inline uint16_t r16(uint32_t a) { uint16_t v; memcpy(&v, gptr(a), 2); return v; }
 
+/* MB of the heap's address space handed out so far (both regions) and in all */
+static unsigned heap_used_mb(void)
+{
+    uint64_t st[8];
+    L.heap_stats(st);
+    uint64_t used = st[0] >= HEAP2_BASE ? HEAP_SIZE + (st[0] - HEAP2_BASE) : st[0] - HEAP_BASE;
+    return (unsigned)(used >> 20);
+}
+static unsigned heap_total_mb(void) { return (HEAP_SIZE + (L.heap_add_region ? HEAP2_SIZE : 0)) >> 20; }
+
 uint32_t host_alloc(uint32_t size)
 {
     if (size == 0)
         size = 1;
     int reused = 0;
     uint32_t p = L.heap_alloc(size, &reused);
-    if (!p)
-        host_fatal("guest heap exhausted (alloc of %u bytes)", size);
+    if (!p) {
+        uint64_t st[8];
+        L.heap_stats(st);
+        host_fatal("guest heap exhausted (alloc of %u bytes; %u MB of %u MB used, %u MB of it in live blocks, %u MB free"
+                   " in fragments)", size, heap_used_mb(), heap_total_mb(), (unsigned)(st[3] >> 20),
+                   (unsigned)(st[4] >> 20));
+    }
     if (reused)
         memset(gptr(p), 0, (size + 15u) & ~15u);
     return p;
@@ -1083,6 +1100,7 @@ static void setup_memory(void)
     map_region(SCRATCH, PAGE);
     map_region(STUB_BASE, STUB_SIZE);
     map_region(HEAP_BASE, HEAP_SIZE);
+    map_region(HEAP2_BASE, HEAP2_SIZE);
     map_region(GDT, PAGE);
     host_stub_for("<host>", "exit");           /* stub 0: the return to the host */
     host_stub_for("<host>", "resume");         /* stub 1: unused here (the emulator's coroutine resume) */
@@ -1576,6 +1594,7 @@ void host_exit(uint32_t code)
     uint64_t seh[4], cc[2];
     L.seh_stats(seh);
     L.call_cache_stats(cc);
+    printf("guest heap: %u MB of %u MB used\n", heap_used_mb(), heap_total_mb());
     printf("process exit code %u: no fault\n", code);
     printf("HLE calls: %llu direct (%llu served in C by the runtime: heap, SEH, hle_fast); SEH raises %llu, unwinds "
            "%llu, handled %llu; call cache %llu hits, %llu misses\n",
@@ -1751,6 +1770,8 @@ int main(int argc, char **argv)
         host_live_open();
     printf("lifted library: %s (%u functions)\n", libpath, *L.table_len);
     L.heap_reset(HEAP_BASE, (uint64_t)HEAP_BASE + HEAP_SIZE);
+    if (L.heap_add_region)
+        L.heap_add_region(HEAP2_BASE, (uint64_t)HEAP2_BASE + HEAP2_SIZE);
     L.fast_reset();
     L.fast_capture(0, NULL, NULL, NULL, 0);    /* CAP_NONE: no capture (d3d8.Recorder._fast_capture) */
     L.set_bridge_stop(STUB_BASE);
